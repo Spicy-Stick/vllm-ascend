@@ -60,15 +60,9 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
-from vllm_ascend.attention.attention_c8_mxfp import (
-    mxfp_cache_spec,
-    mxfp_cache_views_for_spec,
-)
-from vllm_ascend.attention.attention_int8_gqa import (
-    qfa_int8_cache_spec,
-    qfa_int8_paged_cache_views,
-)
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackend, mxfp_cache_views_for_spec
+from vllm_ascend.attention.attention_int8_gqa import qfa_int8_paged_cache_views
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
@@ -131,7 +125,7 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
     from vllm.v1.worker.utils import customize_layer_config
 
@@ -251,19 +245,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
                 config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
                 configs[layer_name] = config
                 spec = config.spec
-        full_attention = (
-            type(spec) is FullAttentionSpec
-            if vllm_version_is("0.34.0")
-            else type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
-        )
-        if (
-            full_attention
-            and is_c8_mxfp_kv_quant(vllm_config)
-            and getattr(attn_module, "kv_cache_dtype", "mxfp8") == "mxfp8"
-        ):
-            spec = mxfp_cache_spec(spec)
-        elif full_attention and is_qfa_int8_kv_quant(vllm_config):
-            spec = qfa_int8_cache_spec(spec)
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
@@ -1582,6 +1563,8 @@ def create_kv_cache_runtime_views(
                         )
                     block_stride //= ratio
                 components = create_cache_component_views(raw, cache_shapes, dtypes, block_stride)
+            if backend is AscendC8MXFPAttentionBackend:
+                components = backend.format_runtime_views(components)
             caches[name] = components
     for name, target in shared_layers.items():
         caches[name] = caches[target]
@@ -1643,11 +1626,13 @@ def unified_allocate_kv_cache(
     )
 
 
+_QWEN_UNIFIED_KV_CACHE_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
 _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "deepseek_v4",
     "deepseek_v41",
     "deepseek_v41_text",
     "glm_moe_dsa",
+    *_QWEN_UNIFIED_KV_CACHE_MODEL_TYPES,
 )
 
 
@@ -1664,8 +1649,33 @@ def _can_use_unified_kv_cache(
         return False
     if not layout.is_block_compact or layout.is_block_outermost:
         return False
-    if any(getattr(spec, "store_on_host", False) for spec in _get_layer_kv_cache_specs(kv_cache_config).values()):
+    layer_specs = _get_layer_kv_cache_specs(kv_cache_config)
+    if any(getattr(spec, "store_on_host", False) for spec in layer_specs.values()):
         return False
+    if model_type in _QWEN_UNIFIED_KV_CACHE_MODEL_TYPES:
+        # Context-parallel caches still use their legacy layouts.
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        if (
+            getattr(parallel_config, "prefill_context_parallel_size", 1) > 1
+            or getattr(parallel_config, "decode_context_parallel_size", 1) > 1
+        ):
+            return False
+        if any(getattr(group, "host_resident", False) for group in kv_cache_config.kv_cache_groups):
+            return False
+        # An out-of-tree subclass can implement the legacy shape hook without
+        # implementing the unified view contract. Keep the entire cache on the
+        # legacy route rather than discovering this after allocating the pool.
+        dense_hook = AscendAttentionBackend.get_runtime_shapes_and_dtypes.__func__
+        layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+        for name, layer in layers.items():
+            if not isinstance(layer_specs.get(name), AttentionSpec):
+                continue
+            backend = layer.get_attn_backend()
+            hook = getattr(backend, "get_runtime_shapes_and_dtypes", None)
+            if hook is None or (
+                backend is not AscendAttentionBackend and getattr(hook, "__func__", None) is dense_hook
+            ):
+                return False
     if model_type == "glm_moe_dsa":
         # Multi-group layerwise cache reuse (e.g. GLM-5.2/5.3 with a DSpark/DFlash2
         # draft group on an AscendStore prefill producer) can pack layers from

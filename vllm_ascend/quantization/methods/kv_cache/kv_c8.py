@@ -202,6 +202,13 @@ class AscendQFAKVCacheAttentionMethod(AscendAttentionScheme):
     """
 
     def create_weights(self, layer: torch.nn.Module) -> None:
+        from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl, AscendQFAInt8AttentionBackend
+
+        # The checkpoint can carry V scales even when the INT8 cache is disabled.
+        # The selected impl already accounts for both the recipe and cache dtype.
+        if isinstance(getattr(layer, "impl", None), AscendQFA3Int8Impl):
+            layer.attn_backend = AscendQFAInt8AttentionBackend
+
         # FP32 regardless of the model dtype: the scale is consumed as FP32 by
         # the backend, and creating it in the model dtype (e.g. BF16) would
         # round the FP32 calibration values on load (0.1 -> 0.10009765625)

@@ -30,12 +30,14 @@ import torch
 import torch_npu
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionBackend,
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
-from vllm_ascend.attention.utils import notify_kv_cache_written
+from vllm_ascend.attention.utils import KVCacheRuntimeShapes, notify_kv_cache_written
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -44,7 +46,7 @@ from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
 from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
 QFA_INT8_GQA_QUANT_MODE = 12
 QFA_INT8_SCALE_LEVEL = 127.0
@@ -77,7 +79,7 @@ def qfa_int8_page_size_bytes(num_kv_heads: int, block_size: int, head_dim: int) 
     return k_elems + v_elems + 4 * kd_elems
 
 
-def qfa_int8_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
+def qfa_int8_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     """Budget the K descale into the page so the planner sizes the pool.
 
     Mirrors mxfp_cache_spec: keep the real D and the scheduler block size,
@@ -102,6 +104,14 @@ def qfa_int8_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
     packet_bytes = qfa_int8_page_size_bytes(spec.num_kv_heads, spec.block_size, spec.head_size)
     content_bytes = packet_bytes // (spec.block_size * spec.num_kv_heads)
     return replace(spec, dtype=torch.int8, state_content_bytes=content_bytes)
+
+
+def _qfa_int8_packet_shapes(
+    num_kernel_blocks: int, num_kv_heads: int, head_dim: int, block_size: int
+) -> KVCacheRuntimeShapes:
+    nz_shape = (num_kernel_blocks, num_kv_heads, head_dim // QFA_INT8_NZ_DIM_FRAG, block_size, QFA_INT8_NZ_DIM_FRAG)
+    descale_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
+    return nz_shape, descale_shape, nz_shape
 
 
 def qfa_int8_paged_cache_views(
@@ -141,19 +151,43 @@ def qfa_int8_paged_cache_views(
     if base_offset % 4:
         raise ValueError("QFA INT8 raw cache base offset must be 4-byte aligned for the FP32 descale view.")
 
-    nz_shape = (
-        num_kernel_blocks,
-        num_kv_heads,
-        head_dim // QFA_INT8_NZ_DIM_FRAG,
-        block_size,
-        QFA_INT8_NZ_DIM_FRAG,
-    )
-    kd_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
+    k_shape, kd_shape, v_shape = _qfa_int8_packet_shapes(num_kernel_blocks, num_kv_heads, head_dim, block_size)
     return (
-        make_page_strided_cache_view(raw_tensor, nz_shape, torch.int8, pitch, 0),
+        make_page_strided_cache_view(raw_tensor, k_shape, torch.int8, pitch, 0),
         make_page_strided_cache_view(raw_tensor, kd_shape, torch.float32, pitch, k_elems),
-        make_page_strided_cache_view(raw_tensor, nz_shape, torch.int8, pitch, k_elems + 4 * kd_elems),
+        make_page_strided_cache_view(raw_tensor, v_shape, torch.int8, pitch, k_elems + 4 * kd_elems),
     )
+
+
+class AscendQFAInt8AttentionBackend(AscendAttentionBackend):
+    """GQA with one PA_NZ packet per kernel block: K, FP32 K descale, V."""
+
+    @classmethod
+    def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
+        if spec.head_size_v != spec.head_size:
+            raise ValueError("QFA INT8 requires equal K and V head sizes.")
+        return qfa_int8_cache_spec(spec)
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: "AttentionSpec",
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        # PA_NZ fixes the component axes for both compact pool layouts.
+        del layout
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+        shapes = _qfa_int8_packet_shapes(runtime_blocks, spec.num_kv_heads, spec.head_size, block_size)
+        return shapes, (torch.int8, torch.float32, torch.int8)
+
+    @staticmethod
+    def get_impl_cls() -> type["AscendQFA3Int8Impl"]:
+        return AscendQFA3Int8Impl
 
 
 class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
