@@ -11,10 +11,9 @@ import torch
 
 from vllm_ascend.attention.attention_int8_gqa import (
     AscendQFA3Int8Impl,
-    AscendQFAInt8AttentionBackend,
     qfa_int8_cache_spec,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionBackendImpl
 from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
 
 PROFILE_PATCH = "vllm_ascend.attention.attention_int8_gqa.get_current_hardware_profile"
@@ -108,9 +107,9 @@ class _Layer(torch.nn.Module):
 
 
 @pytest.mark.parametrize(
-    "cache_dtype,expected_backend", [("auto", AscendAttentionBackend), ("int8", AscendQFAInt8AttentionBackend)]
+    "cache_dtype,expected_impl", [("auto", AscendAttentionBackendImpl), ("int8", AscendQFA3Int8Impl)]
 )
-def test_qfa_recipe_selects_packet_backend_only_for_int8(cache_dtype, expected_backend):
+def test_qfa_recipe_selects_impl_without_replacing_backend(cache_dtype, expected_impl):
     config = _config()
     config.cache_config.cache_dtype = cache_dtype
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
@@ -120,8 +119,8 @@ def test_qfa_recipe_selects_packet_backend_only_for_int8(cache_dtype, expected_b
     with patch("vllm_ascend.attention.attention_v1.get_current_vllm_config_or_none", return_value=config):
         layer.impl = object.__new__(layer.attn_backend.get_impl_cls())
     method.create_weights(layer)
-    assert layer.attn_backend is expected_backend
-    assert type(layer.impl) is expected_backend.get_impl_cls()
+    assert layer.attn_backend is AscendAttentionBackend
+    assert type(layer.impl) is expected_impl
     assert layer.v_cache_scale.dtype == torch.float32
 
 

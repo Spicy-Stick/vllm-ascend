@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import torch
+from vllm.config import set_current_vllm_config
 from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
@@ -34,7 +35,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_views_for_spec,
     mxfp_paged_cache_views,
 )
-from vllm_ascend.attention.attention_int8_gqa import AscendQFAInt8AttentionBackend, qfa_int8_paged_cache_views
+from vllm_ascend.attention.attention_int8_gqa import qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -3164,16 +3165,19 @@ def test_get_kv_cache_spec_uses_c8_mxfp_backend(monkeypatch, head_size_v):
 @pytest.mark.parametrize("block_size", [1, 1024])
 def test_get_kv_cache_spec_budgets_qfa_int8_descale(monkeypatch, block_size):
     original = replace(_plain_full_attention_spec(), block_size=block_size)
-    spec = _run_get_kv_cache_spec(monkeypatch, _c8_mxfp_vllm_config("int8"), original, AscendQFAInt8AttentionBackend)[
-        "attn"
-    ]
+    config = _c8_mxfp_vllm_config("int8")
+    config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
+    spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
     assert spec.dtype == torch.int8
     assert spec.state_content_bytes == 2 * original.head_size + 4
     assert spec.page_size_bytes == original.num_kv_heads * block_size * spec.state_content_bytes
 
 
-def test_qfa_int8_rejects_incompatible_packet_geometry():
-    backend = AscendQFAInt8AttentionBackend
+def test_qfa_int8_rejects_incompatible_packet_geometry(monkeypatch):
+    config = _c8_mxfp_vllm_config("int8")
+    config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
+    monkeypatch.setattr(attention_v1, "get_current_vllm_config_or_none", lambda: config)
+    backend = AscendAttentionBackend
     with pytest.raises(ValueError, match="equal K and V head sizes"):
         backend.customize_spec(_plain_full_attention_spec(head_size_v=128))
 
@@ -3182,12 +3186,21 @@ def test_qfa_int8_rejects_incompatible_packet_geometry():
         backend.get_runtime_shapes_and_dtypes(spec, 2, kernel_block_size=192)
 
 
-@pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8", "int8"])
 def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache_dtype):
-    spec = _run_get_kv_cache_spec(monkeypatch, _c8_mxfp_vllm_config(cache_dtype), _plain_full_attention_spec())["attn"]
+    config = _c8_mxfp_vllm_config(cache_dtype)
+    original = _plain_full_attention_spec()
+    if cache_dtype == "int8":
+        config.quant_config = SimpleNamespace(enable_c8_quant=True)
+        original = replace(original, dtype=torch.int8)
+    spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
 
-    assert spec.dtype == torch.bfloat16
+    assert spec.dtype == original.dtype
     assert spec.state_content_bytes is None
+    with set_current_vllm_config(config):
+        shapes, dtypes = AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 2)
+    assert shapes == ((2, 512, 2, 64),) * 2
+    assert dtypes == (original.dtype,) * 2
 
 
 @pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
@@ -3197,7 +3210,7 @@ def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache
     [
         ("auto", AscendAttentionBackend, 128, 128),
         ("mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
-        ("int8", AscendQFAInt8AttentionBackend, 128, 256),
+        ("int8", AscendAttentionBackend, 128, 256),
     ],
 )
 def test_main_allocator_builds_qwen_gqa_and_gdn_views(
@@ -3210,9 +3223,10 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
         config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     num_blocks, manager_size = 2, 1024
     spec_type = FullAttentionSpec if vllm_version_is("0.34.0") else AttentionSpec
-    gqa_spec = backend.customize_spec(
-        spec_type(block_size=manager_size, num_kv_heads=2, head_size=256, head_size_v=v_dim, dtype=torch.bfloat16)
-    )
+    with set_current_vllm_config(config):
+        gqa_spec = backend.customize_spec(
+            spec_type(block_size=manager_size, num_kv_heads=2, head_size=256, head_size_v=v_dim, dtype=torch.bfloat16)
+        )
     page_bytes = gqa_spec.page_size_bytes + 256
     gqa_spec = replace(gqa_spec, page_size_padded=page_bytes)
     gdn_spec = MambaSpec(
@@ -3248,12 +3262,14 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
         "gqa": SimpleNamespace(get_attn_backend=lambda: backend),
         "gdn": SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend),
     }
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
     fallback = MagicMock(side_effect=AssertionError("Expected unified allocation"))
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", fallback)
 
-    caches = attn_utils.allocate_kv_cache_main(cache_config, torch.device("cpu"), layout, [kernel_size, manager_size])
+    with set_current_vllm_config(config):
+        caches = attn_utils.allocate_kv_cache_main(
+            cache_config, torch.device("cpu"), layout, [kernel_size, manager_size]
+        )
 
     fallback.assert_not_called()
     conv, ssm = caches["gdn"]

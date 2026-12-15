@@ -35,6 +35,7 @@ from vllm.config import (
     get_current_vllm_config,
     get_current_vllm_config_or_none,
     get_layers_from_vllm_config,
+    set_current_vllm_config,
 )
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_rank
 from vllm.logger import logger
@@ -170,13 +171,16 @@ def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], m
 
 def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     """Build Ascend-specific KV cache specs for v2 worker patching."""
-    return _collect_cache_layouts(vllm_config)[0]
+    # Worker RPCs can collect specs outside the model initialization context.
+    with set_current_vllm_config(vllm_config):
+        return _collect_cache_layouts(vllm_config)[0]
 
 
 if not vllm_version_is("0.34.0"):
 
     def get_kv_cache_layer_configs(vllm_config: VllmConfig) -> dict[str, KVCacheLayerConfig]:
-        layouts, configs = _collect_cache_layouts(vllm_config)
+        with set_current_vllm_config(vllm_config):
+            layouts, configs = _collect_cache_layouts(vllm_config)
         return {name: replace(configs[name], spec=spec) for name, spec in layouts.items()}
 
 
