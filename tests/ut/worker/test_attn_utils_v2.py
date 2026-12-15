@@ -976,7 +976,7 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
         cache_dtype="mxfp8",
     )
 
-    # The 4-tuple is truncated: only k, v and k_scale components are zeroed.
+    # The 4-tuple is truncated: only k, k_scale and v components are zeroed.
     assert len(zeroer._zeroers) == 3
 
     # CPU runners cannot launch the Triton kernel; replay its segment-table
@@ -3295,13 +3295,13 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
             assert [view.stride(0) * view.element_size() for view in gqa] == [132128] * 3
         else:
             expected = mxfp_cache_views_for_spec(raw, gqa_spec, kernel_size)
-            # Unified MXFP packs K, V, K_scale, V_scale in the same order as the runtime tuple.
-            assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 262144, 393216, 401408]
+            # Independent of the legacy binder: K, K_scale, V, V_scale in each PA_NZ packet.
+            assert [view.dtype for view in gqa] == [torch.float8_e4m3fn, torch.uint8, torch.float8_e4m3fn, torch.uint8]
+            assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 262144, 270336, 401408]
             assert [view.stride(0) * view.element_size() for view in gqa] == [405632] * 4
         for view, reference in zip(gqa, expected, strict=True):
             assert (view.shape, view.dtype, view.stride()) == (reference.shape, reference.dtype, reference.stride())
-            if cache_dtype == "int8":
-                assert (view.storage_offset() - reference.storage_offset()) * view.element_size() == offset
+            assert (view.storage_offset() - reference.storage_offset()) * view.element_size() == offset
     else:
         prefix = (num_blocks * ratio, kernel_size, 2)
         if layout is KVCacheLayout.LBHNC:
@@ -3358,7 +3358,7 @@ def test_reshape_kv_cache_v2_builds_c8_mxfp_views(monkeypatch, head_size_v):
         kv_cache_config=kv_cache_config,
     )
 
-    k, v, k_scale, v_scale = reshaped[layer_name]
+    k, k_scale, v, v_scale = reshaped[layer_name]
     assert k.shape == (num_blocks, 2, 64 // 32, 512, 32)
     assert v.shape == (num_blocks, 2, head_size_v // 32, 512, 32)
     assert k.dtype == v.dtype == torch.float8_e4m3fn
@@ -3367,7 +3367,7 @@ def test_reshape_kv_cache_v2_builds_c8_mxfp_views(monkeypatch, head_size_v):
     assert k_scale.shape == (num_blocks, 2, 512 // 16, 64 // 64, 16, 2)
     assert v_scale.shape == (num_blocks, 2, head_size_v // 16, 512 // 64, 16, 2)
     assert k_scale.dtype == v_scale.dtype == torch.uint8
-    for view in (k, v, k_scale, v_scale):
+    for view in (k, k_scale, v, v_scale):
         assert view.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
 
 

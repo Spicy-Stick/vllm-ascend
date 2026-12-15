@@ -194,7 +194,7 @@ class AscendAttentionBackend(AttentionBackend):
         src_indices = src_to_dst[:, 0]
         dst_indices = src_to_dst[:, 1]
 
-        # C8-MXFP layers carry (k, v, k_scale, v_scale) tuples; generalize to
+        # C8-MXFP layers carry (k, k_scale, v, v_scale) tuples; generalize to
         # any cache tuple length so scale caches are swapped alongside K/V.
         for src_cache, dst_cache in zip(src_kv_cache, dst_kv_cache):
             dst_cache[dst_indices] = src_cache[src_indices].to(dst_cache.device)
