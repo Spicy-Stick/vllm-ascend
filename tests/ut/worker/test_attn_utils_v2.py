@@ -3111,7 +3111,7 @@ def _c8_mxfp_vllm_config(cache_dtype: str = "mxfp8") -> SimpleNamespace:
         kv_transfer_config=None,
         cache_config=SimpleNamespace(cache_dtype=cache_dtype, kv_cache_layout=None),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3_next")),
         quant_config=None,
     )
@@ -3296,34 +3296,20 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
         assert key.stride(0) * key.element_size() == page_bytes // ratio
 
 
-@pytest.mark.parametrize("parallel_attr", ["prefill_context_parallel_size", "decode_context_parallel_size"])
-def test_qwen_context_parallel_caches_still_use_legacy_allocator(parallel_attr):
+@pytest.mark.parametrize("pcp_size,dcp_size,expected", [(1, 1, True), (2, 1, False), (1, 2, True)])
+def test_qwen_allocator_only_checks_pcp_for_context_parallelism(monkeypatch, pcp_size, dcp_size, expected):
     config = _c8_mxfp_vllm_config("auto")
     config.model_config.hf_text_config.model_type = "qwen3_5_text"
     config.additional_config = {}
-    setattr(config.parallel_config, parallel_attr, 2)
+    config.parallel_config.prefill_context_parallel_size = pcp_size
+    config.parallel_config.decode_context_parallel_size = dcp_size
     cache_config = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
-    assert not attn_utils._can_use_unified_kv_cache(config, cache_config, KVCacheLayout.LBNHC)
+    get_layers = MagicMock()
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", get_layers)
 
-
-def test_qwen_legacy_only_attention_backend_uses_legacy_allocator(monkeypatch):
-    class LegacyOnlyBackend(AscendAttentionBackend):
-        @staticmethod
-        def get_kv_cache_shape(num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str=""):
-            return (2, num_blocks, num_kv_heads, block_size, head_size)
-
-    config = _c8_mxfp_vllm_config("auto")
-    config.model_config.hf_text_config.model_type = "qwen3_5_text"
-    config.additional_config = {}
-    spec = _plain_full_attention_spec()
-    if vllm_version_is("0.34.0"):
-        groups = [KVCacheGroupSpec(["gqa"], spec)]
-    else:
-        groups = [KVCacheGroup({"gqa": spec}, FullAttentionManager.config(), spec.block_size)]
-    cache_config = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=groups)
-    layers = {"gqa": SimpleNamespace(get_attn_backend=lambda: LegacyOnlyBackend)}
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
-    assert not attn_utils._can_use_unified_kv_cache(config, cache_config, KVCacheLayout.LBNHC)
+    # Platform validation handles DCP before allocation.
+    assert attn_utils._can_use_unified_kv_cache(config, cache_config, KVCacheLayout.LBNHC) is expected
+    get_layers.assert_not_called()
 
 
 @pytest.mark.parametrize("head_size_v", [64, 128])

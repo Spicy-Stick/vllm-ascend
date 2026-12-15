@@ -62,7 +62,7 @@ from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, selec
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_paged_cache_views
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
@@ -1650,30 +1650,11 @@ def _can_use_unified_kv_cache(
     layer_specs = _get_layer_kv_cache_specs(kv_cache_config)
     if any(getattr(spec, "store_on_host", False) for spec in layer_specs.values()):
         return False
-    if model_type in _QWEN_UNIFIED_KV_CACHE_MODEL_TYPES:
-        # Context-parallel caches still use their legacy layouts.
-        parallel_config = getattr(vllm_config, "parallel_config", None)
-        if (
-            getattr(parallel_config, "prefill_context_parallel_size", 1) > 1
-            or getattr(parallel_config, "decode_context_parallel_size", 1) > 1
-        ):
-            return False
-        if any(getattr(group, "host_resident", False) for group in kv_cache_config.kv_cache_groups):
-            return False
-        # An out-of-tree subclass can implement the legacy shape hook without
-        # implementing the unified view contract. Keep the entire cache on the
-        # legacy route rather than discovering this after allocating the pool.
-        dense_hook = AscendAttentionBackend.get_runtime_shapes_and_dtypes.__func__
-        layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
-        for name, layer in layers.items():
-            if not isinstance(layer_specs.get(name), AttentionSpec):
-                continue
-            backend = layer.get_attn_backend()
-            hook = getattr(backend, "get_runtime_shapes_and_dtypes", None)
-            if hook is None or (
-                backend is not AscendAttentionBackend and getattr(hook, "__func__", None) is dense_hook
-            ):
-                return False
+    if (
+        model_type in _QWEN_UNIFIED_KV_CACHE_MODEL_TYPES
+        and vllm_config.parallel_config.prefill_context_parallel_size > 1
+    ):
+        return False
     if model_type == "glm_moe_dsa":
         # Multi-group layerwise cache reuse (e.g. GLM-5.2/5.3 with a DSpark/DFlash2
         # draft group on an AscendStore prefill producer) can pack layers from
