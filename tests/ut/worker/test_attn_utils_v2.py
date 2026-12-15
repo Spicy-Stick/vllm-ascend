@@ -3279,13 +3279,13 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
             assert [view.stride(0) * view.element_size() for view in gqa] == [132128] * 3
         else:
             expected = mxfp_cache_views_for_spec(raw, gqa_spec, kernel_size)
-            # K and V have different head dimensions. Connector tuple order
-            # must stay K/V/K-scale/V-scale without changing physical packing.
-            assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 270336, 262144, 401408]
+            # Unified MXFP packs K, V, K_scale, V_scale in the same order as the runtime tuple.
+            assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 262144, 393216, 401408]
             assert [view.stride(0) * view.element_size() for view in gqa] == [405632] * 4
         for view, reference in zip(gqa, expected, strict=True):
             assert (view.shape, view.dtype, view.stride()) == (reference.shape, reference.dtype, reference.stride())
-            assert (view.storage_offset() - reference.storage_offset()) * view.element_size() == offset
+            if cache_dtype == "int8":
+                assert (view.storage_offset() - reference.storage_offset()) * view.element_size() == offset
     else:
         prefix = (num_blocks * ratio, kernel_size, 2)
         if layout is KVCacheLayout.LBHNC:

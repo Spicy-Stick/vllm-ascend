@@ -60,7 +60,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
-from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackend, mxfp_cache_views_for_spec
+from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
@@ -1563,8 +1563,6 @@ def create_kv_cache_runtime_views(
                         )
                     block_stride //= ratio
                 components = create_cache_component_views(raw, cache_shapes, dtypes, block_stride)
-            if backend is AscendC8MXFPAttentionBackend:
-                components = backend.format_runtime_views(components)
             caches[name] = components
     for name, target in shared_layers.items():
         caches[name] = caches[target]

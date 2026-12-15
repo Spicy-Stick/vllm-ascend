@@ -17,6 +17,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 )
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 def _spec(ratio=1, heads=1, v_dim=256, padding=0):
@@ -42,6 +43,9 @@ def test_page_views_partition_payload_and_preserve_padding(ratio, heads, v_dim, 
     backing = torch.full((offset + num_pages * spec.page_size_bytes + guard,), 93, dtype=torch.int8)
     raw = backing[offset:-guard]
     k, v, ks, vs = mxfp_cache_views_for_spec(raw, spec, 512)
+    shapes, dtypes = AscendC8MXFPAttentionBackend.get_runtime_shapes_and_dtypes(spec, num_pages, kernel_block_size=512)
+    assert shapes == (k.shape, v.shape, ks.shape, vs.shape)
+    assert dtypes == (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.uint8, torch.uint8)
     pitch = spec.page_size_bytes // ratio
     k_bytes, ks_bytes, v_bytes, vs_bytes = mxfp_packet_section_sizes(heads, 512, 256, v_dim)
     assert k.shape == (num_pages * ratio, heads, 8, 512, 32)
@@ -65,6 +69,21 @@ def test_page_views_partition_payload_and_preserve_padding(ratio, heads, v_dim, 
     assert (pages[:, start:] == 93).all()
     assert (backing[:offset] == 93).all()
     assert (backing[-guard:] == 93).all()
+
+    # Transfer by tuple index across the two packet layouts, including split pages.
+    unified_backing = torch.full_like(backing, 93)
+    unified_raw = unified_backing[offset:-guard]
+    unified = create_cache_component_views(unified_raw, shapes, dtypes, pitch)
+    for dst, src in zip(unified, (k, v, ks, vs), strict=True):
+        dst.view(torch.uint8).copy_(src.view(torch.uint8))
+    pages = unified_raw.view(num_pages * ratio, pitch)
+    start = 0
+    for marker, size in ((1, k_bytes), (3, v_bytes), (2, ks_bytes), (4, vs_bytes)):
+        assert (pages[:, start : start + size] == marker).all()
+        start += size
+    assert (pages[:, start:] == 93).all()
+    assert (unified_backing[:offset] == 93).all()
+    assert (unified_backing[-guard:] == 93).all()
 
 
 def test_spec_keeps_real_head_dimensions_and_metadata():
