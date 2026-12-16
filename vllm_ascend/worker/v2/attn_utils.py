@@ -1628,13 +1628,13 @@ def unified_allocate_kv_cache(
     )
 
 
-_QWEN_UNIFIED_KV_CACHE_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
 _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "deepseek_v4",
     "deepseek_v41",
     "deepseek_v41_text",
     "glm_moe_dsa",
-    *_QWEN_UNIFIED_KV_CACHE_MODEL_TYPES,
+    "qwen3_5_text",
+    "qwen3_5_moe_text",
 )
 
 
@@ -1655,7 +1655,7 @@ def _can_use_unified_kv_cache(
     if any(getattr(spec, "store_on_host", False) for spec in layer_specs.values()):
         return False
     if (
-        model_type in _QWEN_UNIFIED_KV_CACHE_MODEL_TYPES
+        model_type in ("qwen3_5_text", "qwen3_5_moe_text")
         and vllm_config.parallel_config.prefill_context_parallel_size > 1
     ):
         return False
