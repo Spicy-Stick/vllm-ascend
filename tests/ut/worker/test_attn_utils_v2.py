@@ -27,6 +27,7 @@ from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
 from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import RlConfig
 from vllm_ascend.attention import attention_v1, dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.attention_c8_mxfp import (
@@ -3216,6 +3217,7 @@ def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache
 def test_main_allocator_builds_qwen_gqa_and_gdn_views(
     monkeypatch, model_type, layout, cache_dtype, backend, kernel_size, v_dim
 ):
+    monkeypatch.setattr(attn_utils, "get_ascend_config", lambda: SimpleNamespace(rl_config=RlConfig()))
     config = _c8_mxfp_vllm_config(cache_dtype)
     config.model_config.hf_text_config.model_type = model_type
     config.additional_config = {}
@@ -3312,11 +3314,26 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
         assert key.stride(0) * key.element_size() == page_bytes // ratio
 
 
-@pytest.mark.parametrize("pcp_size,dcp_size,expected", [(1, 1, True), (2, 1, False), (1, 2, True)])
-def test_qwen_allocator_only_checks_pcp_for_context_parallelism(monkeypatch, pcp_size, dcp_size, expected):
+@pytest.mark.parametrize(
+    "model_type,pcp_size,dcp_size,rl_enabled,training_consistency,expected",
+    [
+        ("qwen3_5_text", 1, 1, False, False, True),
+        ("qwen3_5_text", 2, 1, False, False, False),
+        ("qwen3_5_text", 1, 2, False, False, True),
+        ("qwen3_5_text", 1, 1, True, False, True),
+        ("qwen3_5_moe_text", 1, 1, False, True, True),
+        ("qwen3_5_text", 1, 1, True, True, False),
+        ("qwen3_5_moe_text", 1, 1, True, True, False),
+    ],
+)
+def test_qwen_allocator_falls_back_for_pcp_or_fa3(
+    monkeypatch, model_type, pcp_size, dcp_size, rl_enabled, training_consistency, expected
+):
     config = _c8_mxfp_vllm_config("auto")
-    config.model_config.hf_text_config.model_type = "qwen3_5_text"
+    config.model_config.hf_text_config.model_type = model_type
     config.additional_config = {}
+    rl_config = RlConfig(enabled=rl_enabled, enable_training_consistency=training_consistency)
+    monkeypatch.setattr(attn_utils, "get_ascend_config", lambda: SimpleNamespace(rl_config=rl_config))
     config.parallel_config.prefill_context_parallel_size = pcp_size
     config.parallel_config.decode_context_parallel_size = dcp_size
     cache_config = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])

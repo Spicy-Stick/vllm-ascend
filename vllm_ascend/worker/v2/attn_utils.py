@@ -1651,14 +1651,15 @@ def _can_use_unified_kv_cache(
         return False
     if not layout.is_block_compact or layout.is_block_outermost:
         return False
-    layer_specs = _get_layer_kv_cache_specs(kv_cache_config)
-    if any(getattr(spec, "store_on_host", False) for spec in layer_specs.values()):
+    if any(getattr(spec, "store_on_host", False) for spec in _get_layer_kv_cache_specs(kv_cache_config).values()):
         return False
-    if (
-        model_type in ("qwen3_5_text", "qwen3_5_moe_text")
-        and vllm_config.parallel_config.prefill_context_parallel_size > 1
-    ):
-        return False
+    if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            return False
+        # FA3 lacks unified cache views. Remove this fallback when fa3_v1.AscendFABackend is retired.
+        rl_config = get_ascend_config().rl_config
+        if rl_config.enabled and rl_config.enable_training_consistency:
+            return False
     if model_type == "glm_moe_dsa":
         # Multi-group layerwise cache reuse (e.g. GLM-5.2/5.3 with a DSpark/DFlash2
         # draft group on an AscendStore prefill producer) can pack layers from
