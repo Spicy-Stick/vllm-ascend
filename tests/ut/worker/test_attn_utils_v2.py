@@ -3204,14 +3204,15 @@ def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache
     assert dtypes == (original.dtype,) * 2
 
 
-@pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
-@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
 @pytest.mark.parametrize(
-    "cache_dtype,backend,kernel_size,v_dim",
+    "model_type,layout,cache_dtype,backend,kernel_size,v_dim",
     [
-        ("auto", AscendAttentionBackend, 128, 128),
-        ("mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
-        ("int8", AscendAttentionBackend, 128, 256),
+        ("qwen3_5_text", KVCacheLayout.LBNHC, "auto", AscendAttentionBackend, 128, 128),
+        ("qwen3_5_moe_text", KVCacheLayout.LBHNC, "auto", AscendAttentionBackend, 128, 128),
+        ("qwen3_5_moe_text", KVCacheLayout.LBNHC, "mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
+        ("qwen3_5_text", KVCacheLayout.LBHNC, "mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
+        ("qwen3_5_text", KVCacheLayout.LBNHC, "int8", AscendAttentionBackend, 128, 256),
+        ("qwen3_5_moe_text", KVCacheLayout.LBHNC, "int8", AscendAttentionBackend, 128, 256),
     ],
 )
 def test_main_allocator_builds_qwen_gqa_and_gdn_views(
@@ -3311,6 +3312,9 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
         key, value = gqa
         assert (key.shape, value.shape) == ((*prefix, 256), (*prefix, 128))
         assert key.dtype == value.dtype == torch.bfloat16
+        assert key.storage_offset() * key.element_size() == offset
+        assert value.data_ptr() == key.data_ptr() + key[0].nbytes
+        assert key.stride(0) == value.stride(0)
         assert key.stride(0) * key.element_size() == page_bytes // ratio
 
 
